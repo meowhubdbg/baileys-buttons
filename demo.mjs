@@ -4,7 +4,7 @@
  *
  * Setup (on your own machine):
  *   1. Put this file and baileys-buttons.mjs in the same folder
- *      (both are at https://github.com/meowguck-art/baileys-buttons)
+ *      (both are at https://github.com/meowhubdbg/baileys-buttons)
  *   2. npm install @whiskeysockets/baileys qrcode-terminal
  *   3. node demo.mjs [target-jid]
  *      - no arg: sends the demo to your own self-chat
@@ -30,6 +30,7 @@ import {
   sendCallButtons,
   sendList,
   sendPoll,
+  sendHtml,
   getButtonReplyId,
   getListReplyId,
 } from './baileys-buttons.mjs';
@@ -102,6 +103,17 @@ async function runDemo(sock, targetJid) {
     options: ['בוקר 🌅', 'צהריים ☀️', 'ערב 🌙'],
   });
   console.log('✔ poll sent');
+  await sleep(2500);
+
+  // 7. HTML card (Android only — runs inside the bubble)
+  await sendHtml(sock, targetJid, {
+    title: 'HTML card',
+    height: 320,
+    html: '<style>body{margin:0;font-family:Arial,sans-serif;text-align:center;background:#0f172a;color:#fff}button{font-size:20px;padding:14px 28px;border:0;border-radius:12px}</style>'
+      + '<h2 id="n">0</h2><button id="b">Tap me</button>'
+      + '<script>var n=document.getElementById("n");document.getElementById("b").onclick=function(){n.textContent=+n.textContent+1};</script>',
+  });
+  console.log('✔ HTML card sent (Android only)');
 
   console.log('\n✅ Demo complete — tap the buttons, replies will be logged below.\n');
 }

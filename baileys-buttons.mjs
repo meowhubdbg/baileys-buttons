@@ -1,7 +1,7 @@
 'use strict';
 /**
- * baileys-buttons — send WhatsApp interactive buttons, lists and polls
- * with Baileys (WhiskeySockets), without modifying Baileys' source.
+ * baileys-buttons — send WhatsApp interactive buttons, lists, polls and
+ * HTML cards with Baileys (WhiskeySockets), without modifying Baileys' source.
  *
  * Why this exists: Baileys' own `sock.sendMessage()` has no branch for
  * `interactiveMessage` and throws "Invalid media type", and a bare
@@ -24,6 +24,17 @@
  *
  * Plus: `sendRequestPhoneNumber` (ask the recipient to share their number).
  *
+ * Plus: `sendHtml` — a self-contained HTML/CSS/JS page that runs inside
+ * the message bubble (games, calculators, cards). This is the envelope
+ * proven live on an Android phone on 2026-11-24: the page is packed as a
+ * `GenAIaeacdsnwHtmlPrimitive` inside `botForwardedMessage` →
+ * `richResponseMessage`, the title goes in `messageDisclaimerText`,
+ * `botJid` is `0@bot`, and an identical edit is relayed right after the
+ * card (`bypassDownload`) so WhatsApp renders it immediately instead of
+ * showing a Download prompt. Android only — it does not render on iOS,
+ * Web or Desktop, the page has no network/storage, and nothing inside it
+ * can be sent back to the bot.
+ *
  * Usage:
  *   const { sendButtons, sendUrlButtons, sendCopyButtons, sendCallButtons,
  *           sendList, sendPoll, getButtonReplyId } = import ... from './baileys-buttons.mjs';
@@ -42,6 +53,7 @@
  *   });
  */
 
+import { randomUUID } from 'node:crypto';
 import { generateWAMessageFromContent, proto } from '@whiskeysockets/baileys';
 
 // ---------------------------------------------------------------------------
@@ -474,6 +486,153 @@ async function sendFooterOnly(
   return msg.key;
 }
 
+// ---------------------------------------------------------------------------
+// HTML cards — a self-contained page running inside the message bubble.
+// ---------------------------------------------------------------------------
+
+/**
+ * Build the raw message content for an HTML card (advanced use / testing).
+ * `sendHtml` below is the ready-made sender.
+ *
+ * The envelope is the one proven live on Android (2026-11-24), following
+ * Zaileys' html-app construction: empty `submessages`, the title in
+ * `messageDisclaimerText`, `botJid: '0@bot'`, a UUID `response_id`, no
+ * `messageSecret`/`botResponseId`, and a fixed-height style pinned in
+ * front of the HTML. Do not "improve" these fields — the earlier
+ * GamesWhats-style envelope (title as a submessage, long bot JID) arrived
+ * on the phone as "this WhatsApp version does not support this message".
+ *
+ * @param {string} html self-contained HTML/CSS/JS (inline everything —
+ *   the card has no network, so no external scripts, styles or images)
+ * @param {object} [opts]
+ * @param {string} [opts.title] disclaimer/title text shown with the card
+ * @param {number|null} [opts.height=560] card height in px (1–4096);
+ *   `null` sends the HTML without the height-pinning style
+ * @param {string} [opts.botJid='0@bot'] metadata only, not the sender
+ * @param {number} [opts.maxBytes=262144] payload size guard (256 KB)
+ */
+function buildHtmlContent(html, { title = '', height = 560, botJid = '0@bot', maxBytes = 256 * 1024 } = {}) {
+  if (typeof html !== 'string' || !html.trim()) {
+    throw new Error('buildHtmlContent: html must be a non-empty string');
+  }
+  if (height !== null && (!Number.isInteger(height) || height < 1 || height > 4096)) {
+    throw new Error('buildHtmlContent: height must be an integer between 1 and 4096, or null');
+  }
+  const payloadHtml = height === null
+    ? html
+    : `<style>html,body{margin:0;height:${height}px;max-height:${height}px;overflow:hidden}</style>` + html;
+  if (Buffer.byteLength(payloadHtml, 'utf8') > maxBytes) {
+    throw new Error(`buildHtmlContent: HTML payload is over ${maxBytes} bytes — WhatsApp will not render it`);
+  }
+  const payload = {
+    response_id: randomUUID(),
+    sections: [
+      {
+        view_model: {
+          primitive: {
+            payload: payloadHtml,
+            trusted_sources: [],
+            __typename: 'GenAIaeacdsnwHtmlPrimitive',
+          },
+          __typename: 'GenAISingleLayoutViewModel',
+        },
+      },
+    ],
+  };
+  return {
+    messageContextInfo: {
+      deviceListMetadata: {},
+      deviceListMetadataVersion: 2,
+      botMetadata: {
+        messageDisclaimerText: title || '',
+        richResponseSourcesMetadata: { sources: [] },
+      },
+    },
+    botForwardedMessage: {
+      message: {
+        richResponseMessage: {
+          messageType: 1,
+          submessages: [],
+          unifiedResponse: {
+            data: Buffer.from(JSON.stringify(payload), 'utf8').toString('base64'),
+          },
+          contextInfo: {
+            forwardingScore: 1,
+            isForwarded: true,
+            forwardedAiBotMessageInfo: { botJid },
+            forwardOrigin: 4,
+          },
+        },
+      },
+    },
+  };
+}
+
+/**
+ * Send an HTML card: a self-contained HTML/CSS/JS page that runs inside
+ * the WhatsApp message bubble (a game, a calculator, an animated card…).
+ *
+ *   await sendHtml(sock, jid, {
+ *     title: 'Snake',
+ *     height: 560,
+ *     html: '<style>...</style><canvas id="c"></canvas><script>...</script>',
+ *   });
+ *
+ * Limits (measured on WhatsApp Android): renders only on compatible
+ * Android clients — NOT iOS/Web/Desktop. Inside the page, JS/Canvas/
+ * WebGL/Web Audio and `data:` images work; there is NO network
+ * (fetch/XHR/WebSocket/remote images), no links or form submits, no
+ * localStorage/IndexedDB, and nothing can be sent back to the bot —
+ * score/state live only inside that message instance. This is an
+ * undocumented internal format and may break when WhatsApp changes it.
+ *
+ * `bypassDownload` (default true) relays an identical edit of the card
+ * immediately after sending it; that is what makes WhatsApp render the
+ * card straight away instead of showing a Download/approval prompt.
+ * A failure of that edit does not fail the send.
+ *
+ * Options are the same as `buildHtmlContent`, plus `quoted`.
+ */
+async function sendHtml(
+  sock,
+  jid,
+  { html, title = '', height = 560, botJid = '0@bot', bypassDownload = true, maxBytes, quoted } = {}
+) {
+  if (!sock?.user?.id) {
+    throw new Error('sendHtml: sock is not connected (sock.user.id is missing)');
+  }
+  const content = buildHtmlContent(html, { title, height, botJid, maxBytes });
+  const msg = generateWAMessageFromContent(jid, content, { quoted, userJid: sock.user.id });
+  await sock.relayMessage(jid, msg.message, { messageId: msg.key.id });
+
+  if (bypassDownload) {
+    try {
+      const edit = generateWAMessageFromContent(
+        jid,
+        {
+          botForwardedMessage: {
+            message: {
+              protocolMessage: {
+                key: { remoteJid: jid, fromMe: true, id: msg.key.id },
+                type: 14, // MESSAGE_EDIT
+                editedMessage: msg.message,
+              },
+            },
+          },
+        },
+        { userJid: sock.user.id }
+      );
+      if (edit.key?.id) {
+        await sock.relayMessage(jid, edit.message, { messageId: edit.key.id });
+      }
+    } catch {
+      // The card itself is already sent; a failed bypass edit only means
+      // the recipient may see the Download prompt instead of the card.
+    }
+  }
+  return msg.key;
+}
+
 // Reply parsing
 // ---------------------------------------------------------------------------
 
@@ -527,6 +686,8 @@ export {
   sendPoll, // native poll
   sendRequestPhoneNumber, // ask the recipient to share their number
   sendFooterOnly, // footer text, no buttons (ai: false skips the AI badge)
+  sendHtml, // HTML/CSS/JS card running inside the bubble (Android only)
+  buildHtmlContent, // raw HTML-card message content (advanced/testing)
   // reply parsing
   getButtonReplyId,
   getListReplyId,

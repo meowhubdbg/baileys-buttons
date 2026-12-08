@@ -1,8 +1,8 @@
 # baileys-buttons
 
-Send WhatsApp **interactive buttons, dropdown lists and polls** with
-[Baileys](https://github.com/WhiskeySockets/Baileys), without modifying
-Baileys' source.
+Send WhatsApp **interactive buttons, dropdown lists, polls and HTML
+cards** with [Baileys](https://github.com/WhiskeySockets/Baileys), without
+modifying Baileys' source.
 
 ## Files
 
@@ -36,6 +36,19 @@ Dropdown lists (`sendList`) use the classic `ListMessage` proto instead:
 `generateWAMessageFromContent` + `relayMessage` with the
 `biz → list(type=product_list,v=2)` node and no `viewOnceMessage` wrapper —
 the interactive `single_select` variant does not render on iOS.
+
+HTML cards (`sendHtml`) use yet another envelope, the one proven live on an
+Android phone on 2026-11-24 (following
+[Zaileys](https://zaileys.kejaa.id/messaging/html-app)' html-app
+construction): the page is packed as a `GenAIaeacdsnwHtmlPrimitive` inside
+`botForwardedMessage → richResponseMessage`, with empty `submessages`, the
+title in `messageDisclaimerText`, `botJid: '0@bot'`, a UUID `response_id`,
+and a fixed-height style pinned in front of the HTML. An identical edit is
+relayed right after the card (`bypassDownload`) so WhatsApp renders it
+immediately instead of showing a Download prompt. The earlier
+GamesWhats-style envelope (title as a submessage, long bot JID) arrived on
+the phone as "this WhatsApp version does not support this message" — the
+details above are the difference.
 
 ## Install
 
@@ -176,6 +189,51 @@ await sendRequestPhoneNumber(sock, jid);
 > Verify on a real phone before relying on it — an earlier attempt at this
 > (in `baileys-easy`) was stripped after failed live tests.
 
+### `sendHtml` — HTML/CSS/JS card inside the message bubble
+
+Sends a self-contained HTML page that runs inside the WhatsApp message
+bubble — a game, a calculator, an animated card. Inline everything: the
+card has no network, so no external scripts, styles or images.
+
+```js
+const { sendHtml } = require('baileys-buttons');
+
+await sendHtml(sock, jid, {
+  title: 'Tap counter',   // optional: title/disclaimer shown with the card
+  height: 320,            // optional: card height in px, 1–4096 (default 560)
+  html: `
+    <style>
+      body { margin:0; font-family:Arial,sans-serif; text-align:center;
+             background:#0f172a; color:#fff; }
+      button { font-size:20px; padding:14px 28px; border:0; border-radius:12px; }
+    </style>
+    <h2 id="n">0</h2>
+    <button onclick="n.textContent = +n.textContent + 1">Tap me</button>
+    <script>var n = document.getElementById('n');</script>
+  `,
+});
+// → returns msg.key
+```
+
+Options: `title`, `height` (px, 1–4096, default `560`; `null` sends the
+HTML without the height-pinning style), `botJid` (metadata only, default
+`'0@bot'`), `bypassDownload` (default `true` — relay an identical edit
+right after the card so WhatsApp renders it immediately instead of showing
+a Download prompt; a failure of that edit does not fail the send),
+`maxBytes` (payload guard, default 256 KB), and `quoted`.
+`buildHtmlContent(html, opts)` is also exported if you need the raw message
+content for your own relay.
+
+**Limits** (measured on WhatsApp Android): renders only on compatible
+Android clients — **not** iOS/Web/Desktop. Inside the page, JS, Canvas 2D,
+WebGL, Web Audio, blob Workers and `data:` images work; there is **no**
+network (fetch/XHR/WebSocket/remote images), no links/`window.open`/form
+submits, no `localStorage`/`sessionStorage`/IndexedDB, no in-card
+scrolling, and **nothing can be sent back to the bot** — score and state
+live only inside that message instance. This is an undocumented internal
+format; WhatsApp may change or break it at any time. Live-tested on Android
+on 2026-11-24 with a full Snake game.
+
 ### `sendInteractive` — mix any types in one message
 
 For mixed-type messages, build buttons with the builders and pass them raw:
@@ -202,6 +260,13 @@ in-app browser (the "Test D" recipe: `merchant_url` + `webview_presentation:
 
 ## Changelog
 
+- **1.4.0** — new `sendHtml(sock, jid, { html, title, height })`: a
+  self-contained HTML/CSS/JS page running inside the message bubble
+  (Android only), using the envelope proven live on a phone on 2026-11-24
+  (`GenAIaeacdsnwHtmlPrimitive` in `botForwardedMessage →
+  richResponseMessage`, title in `messageDisclaimerText`, `botJid: '0@bot'`,
+  height-pinning style, `bypassDownload` identical edit). Also exports
+  `buildHtmlContent(html, opts)` for the raw message content.
 - **1.3.3** — new `ctaWebview(displayText, url)` builder: same as `ctaUrl` but
   opens the link in WhatsApp's in-app webview (the "Test D" recipe:
   `merchant_url` + `webview_presentation: 'full'` + `webview_interaction: true`;
@@ -235,4 +300,6 @@ sock.ev.on('messages.upsert', async ({ messages }) => {
   They are fully tappable for the recipient in a normal chat. `cta_*`
   buttons are tappable everywhere.
 - Keep button counts small (quick replies: max 3 per message).
+- HTML cards are Android-only and undocumented — expect them to break
+  someday, and keep a text fallback for iOS/Web recipients.
 - Tested with `@whiskeysockets/baileys` `7.0.0-rc14`.
